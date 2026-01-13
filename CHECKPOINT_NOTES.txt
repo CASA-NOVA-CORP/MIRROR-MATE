@@ -1,0 +1,1 @@
+enforcement_array_v1 — Accessibility service sovereign executor; JS→native one-way writer via GameGuardModule; supports multi-app array; E2E kick verified; no native self-mutation.
