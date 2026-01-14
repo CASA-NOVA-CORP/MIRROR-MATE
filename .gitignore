@@ -63,3 +63,6 @@ yarn-error.*
 !/android/gradlew
 !/android/gradlew.bat
 !/android/settings.gradle
+
+# root android build outputs
+/android/build/**
