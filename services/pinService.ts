@@ -113,16 +113,17 @@ export class PinService {
 
   /**
    * Sync PIN hash to device_links.master_pin (OPTIONAL, non-blocking)
-   * Updates device_links.master_pin = hash, does not throw
+   * Updates device_links.master_pin = <saltHex>:<hash> (packed format), does not throw
    */
   static async syncPinHashToDeviceLink(deviceLinkId: string): Promise<void> {
     try {
-      const hash = await this.getPinHash();
-      if (!hash) return;
+      const hash = await SecureStore.getItemAsync(HOST_PIN_HASH_KEY);
+      const saltHex = await SecureStore.getItemAsync(HOST_PIN_SALT_KEY);
+      if (!hash || !saltHex) return;
 
       await supabase
         .from('device_links')
-        .update({ master_pin: hash })
+        .update({ master_pin: `${saltHex}:${hash}` })
         .eq('id', deviceLinkId);
     } catch (error) {
       // Non-critical, don't throw
@@ -132,7 +133,7 @@ export class PinService {
 
   /**
    * Sync PIN hash from DB to join device (OPTIONAL, non-blocking)
-   * Reads device_links.master_pin for kid_id + status='paired', stores locally, returns boolean
+   * Reads device_links.master_pin (packed as <saltHex>:<hash>) for kid_id + status='paired', stores locally, returns boolean
    */
   static async syncPinHashFromDbToJoin(kidId: string): Promise<boolean> {
     try {
@@ -145,8 +146,15 @@ export class PinService {
 
       if (error || !data?.master_pin) return false;
 
-      // Store DB-provided hash locally so emergency verify works offline
-      await SecureStore.setItemAsync(HOST_PIN_HASH_KEY, data.master_pin);
+      const packed = data.master_pin;
+      if (!packed || !packed.includes(':')) return false;
+
+      const [saltHex, hash] = packed.split(':');
+      if (!saltHex || !hash) return false;
+
+      // Store DB-provided hash and salt locally so emergency verify works offline
+      await SecureStore.setItemAsync(HOST_PIN_HASH_KEY, hash);
+      await SecureStore.setItemAsync(HOST_PIN_SALT_KEY, saltHex);
       await AsyncStorage.setItem(HOST_PIN_SET_KEY, 'true');
       return true;
     } catch {
@@ -342,6 +350,7 @@ export class PinService {
   /**
    * Legacy: syncPinFromSupabase() -> syncPinHashFromDbToJoin()
    * Note: This method tries to get kidId from deviceLinkId first
+   * Handles packed format: <saltHex>:<hash>
    */
   static async syncPinFromSupabase(): Promise<boolean> {
     try {
@@ -356,8 +365,15 @@ export class PinService {
 
       if (error || !data?.master_pin || !data?.kid_id) return false;
 
-      // Store DB-provided hash locally
-      await SecureStore.setItemAsync(HOST_PIN_HASH_KEY, data.master_pin);
+      const packed = data.master_pin;
+      if (!packed || !packed.includes(':')) return false;
+
+      const [saltHex, hash] = packed.split(':');
+      if (!saltHex || !hash) return false;
+
+      // Store DB-provided hash and salt locally
+      await SecureStore.setItemAsync(HOST_PIN_HASH_KEY, hash);
+      await SecureStore.setItemAsync(HOST_PIN_SALT_KEY, saltHex);
       await AsyncStorage.setItem(HOST_PIN_SET_KEY, 'true');
       return true;
     } catch {

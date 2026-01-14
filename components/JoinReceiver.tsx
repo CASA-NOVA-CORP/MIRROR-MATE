@@ -367,6 +367,7 @@ const styles = StyleSheet.create({
   topSection: {
     alignItems: 'center',
     width: '100%',
+    marginTop: 12,
   },
   logoContainer: {
     marginBottom: 40,

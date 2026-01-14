@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { View, Text, StyleSheet, Pressable, Platform, TouchableOpacity, SafeAreaView, BackHandler, AppState as RNAppState, AppStateStatus, Modal } from 'react-native';
+import { View, Text, StyleSheet, Pressable, Platform, TouchableOpacity, SafeAreaView, BackHandler, AppState as RNAppState, AppStateStatus } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { PackageScannerService } from '../services/packageScanner';
 import { AccessibilityService } from '../services/accessibilityService';
@@ -22,6 +22,7 @@ export const MainScreen: React.FC<MainScreenProps> = ({ kidId, onUnlock, onShowP
   const [isInitializing, setIsInitializing] = useState<boolean>(true);
   const [hasApps, setHasApps] = useState<boolean>(false);
   const [showPinModal, setShowPinModal] = useState<boolean>(false);
+  const [showPinOverlay, setShowPinOverlay] = useState<boolean>(false);
   const [showAdminMode, setShowAdminMode] = useState<boolean>(false);
   const [pinPadShake, setPinPadShake] = useState<boolean>(false);
 
@@ -36,6 +37,7 @@ export const MainScreen: React.FC<MainScreenProps> = ({ kidId, onUnlock, onShowP
       if (nextAppState === 'background' || nextAppState === 'inactive') {
         setShowAdminMode(false);
         setShowPinModal(false);
+        setShowPinOverlay(false);
       } else if (nextAppState === 'active') {
         // App resumed - hydrate native Set with current blocked packages
         loadStatus();
@@ -217,6 +219,10 @@ export const MainScreen: React.FC<MainScreenProps> = ({ kidId, onUnlock, onShowP
   const handleLogoPressIn = () => {
     // Start 5-second timer for emergency admin mode entry
     // If already in admin mode, this will trigger exit
+    // If PIN overlay is visible, do nothing (avoid double triggers)
+    if (showPinOverlay) {
+      return;
+    }
     if (showAdminMode) {
       // Exit admin mode on long-press
       longPressTimer.current = setTimeout(() => {
@@ -226,8 +232,9 @@ export const MainScreen: React.FC<MainScreenProps> = ({ kidId, onUnlock, onShowP
     } else {
       // Enter admin mode on long-press
       longPressTimer.current = setTimeout(() => {
-        console.log('[MAINSCREEN] Logo long-press completed - showing PIN modal');
-        setShowPinModal(true);
+        console.log('[MAINSCREEN] Logo long-press completed - showing PIN overlay');
+        console.log("LONG_PRESS_FIRED: opening PIN overlay");
+        setShowPinOverlay(true);
       }, 5000);
     }
   };
@@ -323,25 +330,6 @@ export const MainScreen: React.FC<MainScreenProps> = ({ kidId, onUnlock, onShowP
         )}
       </View>
 
-      {/* PIN Entry Modal */}
-      <Modal
-        visible={showPinModal}
-        transparent={true}
-        animationType="fade"
-        onRequestClose={handlePinCancel}
-      >
-        <View style={styles.modalContainer}>
-          <View style={styles.modalContent}>
-            <PinPad
-              onComplete={handlePinComplete}
-              onCancel={handlePinCancel}
-              title="ENTER SECURITY PIN"
-              shouldShake={pinPadShake}
-            />
-          </View>
-        </View>
-      </Modal>
-
       {/* Admin Mode Overlay */}
       <AdminModeOverlay
         ref={adminModeRef}
@@ -349,6 +337,38 @@ export const MainScreen: React.FC<MainScreenProps> = ({ kidId, onUnlock, onShowP
         visible={showAdminMode}
         onLock={handleLock}
       />
+
+      {/* PIN Entry Overlay */}
+      {showPinOverlay && (
+        <View style={{
+          position: "absolute",
+          top: 0, left: 0, right: 0, bottom: 0,
+          backgroundColor: "rgba(0,0,0,0.92)",
+          justifyContent: "center",
+          paddingHorizontal: 20,
+          zIndex: 9999,
+        }}>
+          <PinPad
+            title="ENTER SECURITY PIN"
+            shouldShake={pinPadShake}
+            onComplete={async (pin) => {
+              const ok = await PinService.verifyPin(pin);
+              if (ok) {
+                setShowPinOverlay(false);
+                setShowAdminMode(true); // existing behavior
+                setPinPadShake(false);
+              } else {
+                setPinPadShake(true);
+                setTimeout(() => setPinPadShake(false), 300);
+              }
+            }}
+            onCancel={() => {
+              setShowPinOverlay(false);
+              setPinPadShake(false);
+            }}
+          />
+        </View>
+      )}
     </SafeAreaView>
   );
 };
