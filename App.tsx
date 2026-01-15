@@ -13,6 +13,7 @@ import { PinService } from './services/pinService';
 import { PackageScannerService } from './services/packageScanner';
 import { PairingService } from './services/pairingService';
 import { AccessibilityService } from './services/accessibilityService';
+import { supabase } from './services/supabase';
 
 
 type AppState = 'alignment_gate' | 'create_pin' | 'host' | 'join' | 'silent' | 'emergency' | 'host_pin_gate';
@@ -35,6 +36,17 @@ export default function App() {
   // BOOTSTRAP GUARD: Prevent destructive cleanup during initial mount
   const hasBootstrapped = useRef<boolean>(false);
 
+  // JOIN IDENTITY STATE: Single source of truth for JOIN identity (event-driven, no polling)
+  const [joinIdentity, setJoinIdentity] = useState<{
+    role: 'HOST' | 'JOIN' | null;
+    kidId: string | null;
+    deviceLinkId: string | null;
+  }>({
+    role: null,
+    kidId: null,
+    deviceLinkId: null,
+  });
+
   useEffect(() => {
     initializeApp();
     
@@ -51,6 +63,115 @@ export default function App() {
       subscription.remove();
     };
   }, []);
+
+  // JOIN IDENTITY HYDRATION: Load identity from disk once on mount (event-driven, no polling)
+  useEffect(() => {
+    const hydrateJoinIdentity = async () => {
+      try {
+        const role = await PinService.getRole();
+        const kidId = await PinService.getJoinId();
+        const deviceLinkId = await PinService.getDeviceLinkId();
+        
+        // Only update if identity is valid
+        if (role && kidId && deviceLinkId) {
+          setJoinIdentity({ role, kidId, deviceLinkId });
+          console.log('[JOIN_IDENTITY_HYDRATION] Identity loaded:', {
+            role,
+            hasKidId: !!kidId,
+            hasDeviceLinkId: !!deviceLinkId
+          });
+        } else {
+          console.log('[JOIN_IDENTITY_HYDRATION] No valid identity found');
+        }
+      } catch (error) {
+        console.error('[JOIN_IDENTITY_HYDRATION] Error loading identity:', error);
+      }
+    };
+
+    // Load identity once on mount (no polling, no delays)
+    hydrateJoinIdentity();
+  }, []);
+
+  // JOIN BACKGROUND SYNC: Realtime listener for JOIN devices (identity-gated, event-driven)
+  // This ensures Host toggles immediately update native enforcement, even when app is in background
+  // DEPENDENCY: Re-runs when joinIdentity changes (after pairing/hydration)
+  useEffect(() => {
+    // Identity gate: Only proceed if JOIN identity is valid
+    if (joinIdentity.role !== 'JOIN' || !joinIdentity.kidId || !joinIdentity.deviceLinkId) {
+      console.log('[JOIN_BACKGROUND_SYNC] Skipping listener setup - identity not ready:', {
+        role: joinIdentity.role,
+        hasKidId: !!joinIdentity.kidId,
+        hasDeviceLinkId: !!joinIdentity.deviceLinkId
+      });
+      return;
+    }
+
+    let joinRealtimeChannel: ReturnType<typeof supabase.channel> | null = null;
+    let isSubscribed = false;
+
+    const kidId = joinIdentity.kidId;
+
+    console.log('[JOIN_BACKGROUND_SYNC] Setting up Realtime listener for kid_id:', kidId);
+
+    // TEMPORARY: Remove filter to test if it's a filter syntax issue vs Realtime/RLS issue
+    // Once confirmed working, restore filter: filter: `kid_id=eq.${kidId}`
+    // Subscribe to kid_apps changes for this kid_id
+    joinRealtimeChannel = supabase
+      .channel(`join-kid-apps`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*', // Listen to INSERT, UPDATE
+          schema: 'public',
+          table: 'kid_apps',
+          // TEMPORARY: Filter removed to test if it's a filter syntax issue vs Realtime/RLS issue
+          // TODO: Restore filter once confirmed working: filter: `kid_id=eq.${kidId}`,
+        },
+        async (payload) => {
+          // Filter in handler: only process events for this kid_id
+          const payloadKidId = (payload.new as any)?.kid_id || (payload.old as any)?.kid_id;
+          if (payloadKidId !== kidId) {
+            console.log('[JOIN_BACKGROUND_SYNC] Ignoring event for different kid_id:', payloadKidId);
+            return;
+          }
+
+          console.log('[JOIN_BACKGROUND_SYNC] Realtime event received:', payload.eventType, 'for kid_id:', kidId);
+          
+          // Trigger existing proven sync path
+          console.log('[JOIN_SYNC_START] kid_id=', kidId);
+          
+          try {
+            // Use existing proven path: AccessibilityService.syncGuardedPackages
+            // This fetches blocked apps and updates native enforcement
+            // forceWrite=true: Realtime events mean Host explicitly toggled, so we trust empty lists
+            await AccessibilityService.syncGuardedPackages(kidId, true);
+            console.log('[JOIN_SYNC_COMPLETE] kid_id=', kidId);
+          } catch (error) {
+            console.error('[JOIN_BACKGROUND_SYNC] Error in sync path:', error);
+          }
+        }
+      )
+      .subscribe((status, err) => {
+        console.log('[JOIN_BACKGROUND_SYNC] Subscribe status:', status);
+        if (err) {
+          console.error('[JOIN_BACKGROUND_SYNC] Subscribe error:', err);
+        }
+        if (status === 'SUBSCRIBED') {
+          isSubscribed = true;
+          console.log('[JOIN_BACKGROUND_SYNC] Listener subscribed successfully for kid_id:', kidId);
+          console.log('[JOIN_BACKGROUND_SYNC] listener active');
+        } else if (status === 'CHANNEL_ERROR') {
+          console.error('[JOIN_BACKGROUND_SYNC] Channel error for kid_id:', kidId);
+        }
+      });
+
+    return () => {
+      if (joinRealtimeChannel && isSubscribed) {
+        console.log('[JOIN_BACKGROUND_SYNC] Cleaning up Realtime listener');
+        supabase.removeChannel(joinRealtimeChannel);
+      }
+    };
+  }, [joinIdentity]); // Re-run when identity changes (after pairing/hydration)
 
   // HOST RESUME CHECK: Check for existing paired session and resume to Command Center
   const checkHostResume = useCallback(async (): Promise<boolean> => {
@@ -508,7 +629,17 @@ const newJoinerId = newKidId; // joiner_id logic (maps to kid_id in DB)
     }
     await AsyncStorage.setItem("@mirror_mate:is_paired", "true");
     console.log("JOIN_PERSIST_OK kidId=", newJoinerId, "device_link_id=", deviceLinkId);
-// Go to silent mode - no UI visible
+    
+    // TRIGGER REALTIME LISTENER: Update identity state immediately after pairing (event-driven)
+    // This ensures the Realtime listener is set up immediately after pairing completes
+    setJoinIdentity({
+      role: 'JOIN',
+      kidId: newJoinerId,
+      deviceLinkId: deviceLinkId ?? '',
+    });
+    console.log('[JOIN_PAIRED] Identity state updated - Realtime listener will be triggered');
+    
+    // Go to silent mode - no UI visible
     setAppState('silent');
   };
 

@@ -37,6 +37,10 @@ interface CachedPermissions {
 // This is the Join-side cache that gets updated via realtime kid_apps changes
 const blockedPackagesCache: Map<string, Set<string>> = new Map();
 
+// BOOTSTRAP GUARD: Track if we've ever synced a non-empty blocklist per kidId
+// Prevents accidental self-wipe: if native has blocks but fetch returns empty, skip write
+const hasSyncedNonEmptyBlocklist: Map<string, boolean> = new Map();
+
 // Debounce guard: track last blocked package and timestamp
 let lastBlockedPackage: string | null = null;
 let lastBlockedTime: number = 0;
@@ -280,6 +284,10 @@ export class AccessibilityService {
       const sample = allBlockedPackages.slice(0, 5).join(',');
       console.log(`JOIN_NATIVE_SYNC_SET_UPDATE kid=${kidId} size=${allBlockedPackages.length} sample=[${sample}]`);
       
+      // Success criteria log format: JS_UPDATE_ARRAY blocked_csv=...
+      const blockedCsv = allBlockedPackages.join(',');
+      console.log(`JS_UPDATE_ARRAY blocked_csv=${blockedCsv}`);
+      
       // JOIN → NATIVE HANDOFF: Use GameGuardModule (authoritative writer) to update blocked_csv
       console.log('[JOIN] APPLYING BLOCKLIST TO NATIVE', allBlockedPackages);
       if (GameGuardModule?.updateBlockedAppsArray) {
@@ -298,16 +306,34 @@ export class AccessibilityService {
    * Silent Block Enforcement: Interrupt & Exit behavior
    * Note: Function name kept as 'syncGuardedPackages' for native module compatibility
    * K.I.S.S.: Fetches from Supabase only for initial sync, then relies on realtime updates
+   * BOOTSTRAP GUARD: Prevents accidental self-wipe - skip empty write if native already has blocks
    */
-  static async syncGuardedPackages(kidId: string): Promise<void> {
+  static async syncGuardedPackages(kidId: string, forceWrite: boolean = false): Promise<void> {
     if (Platform.OS !== 'android' || !PackageScannerNative) {
       return;
     }
 
     try {
-      // Get blocked packages from kid_apps.is_blocked (cached)
+      // Get blocked packages from kid_apps.is_blocked (bypass cache to get fresh data)
       // Block apps where is_blocked = TRUE
-      const blockedPackages = await this.getBlockedPackagesFromKidApps(kidId, true);
+      const blockedPackages = await this.getBlockedPackagesFromKidApps(kidId, false);
+      
+      // BOOTSTRAP GUARD: Prevent accidental self-wipe
+      // If fetch returns empty but we've previously synced non-empty blocks, skip write
+      // UNLESS forceWrite is true (Host explicitly turned everything OFF via Realtime event)
+      const hasSyncedBefore = hasSyncedNonEmptyBlocklist.get(kidId) || false;
+      const isEmpty = blockedPackages.length === 0;
+      
+      if (isEmpty && hasSyncedBefore && !forceWrite) {
+        console.log('[JOIN_BOOTSTRAP_GUARD] Skipping empty blocklist write - native may already have blocks');
+        console.log('[JOIN_BOOTSTRAP_GUARD] If Host explicitly unblocked everything, this will be handled by Realtime event');
+        return;
+      }
+      
+      // Track if we've synced a non-empty blocklist
+      if (!isEmpty) {
+        hasSyncedNonEmptyBlocklist.set(kidId, true);
+      }
       
       // Sync to native via private method
       const blockedSet = new Set(blockedPackages);
